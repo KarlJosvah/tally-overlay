@@ -45,6 +45,10 @@ static const int kMaxElems = 12;
 enum : UINT { WM_EDIT_ENTER = WM_APP + 1, WM_EDIT_ESC = WM_APP + 2, WM_SHOWAPP = WM_APP + 3 };
 enum : int  { ID_NAME = 1, ID_ELEM = 2 };
 static const UINT_PTR TIMER_FLASH = 1;
+static const UINT_PTR TIMER_TICK  = 2;            // idle / fade ticker
+static const int   kFullAlpha  = 255;
+static const int   kFadedAlpha = 90;              // opacity once the overlay has been idle
+static const ULONGLONG kIdleMs = 3000;            // idle time before fading
 
 // theme
 static const COLORREF C_BG       = RGB(30, 31, 34);
@@ -72,7 +76,7 @@ struct Group {
 };
 
 enum class Screen { Groups, Edit, Cards };
-enum class HK { None, Back, Plus, Global, GroupRow, GroupEdit, GroupDel, ElemRow, ElemDel, AddElem, Save, Card };
+enum class HK { None, Back, Plus, Global, Close, GroupRow, GroupEdit, GroupDel, ElemRow, ElemDel, AddElem, Save, Card };
 struct Hit {
     HK k = HK::None; int i = -1;
     bool operator==(const Hit& o) const { return k == o.k && i == o.i; }
@@ -110,6 +114,10 @@ static ULONGLONG g_flashUntil[kMaxElems];
 static int  g_pressCard = -1;
 static bool g_global = false;                     // global hotkeys toggle
 static bool g_hkOk[kMaxElems];
+
+// overlay fade state
+static ULONGLONG g_lastActive = 0;
+static int g_alpha = kFullAlpha, g_alphaTarget = kFullAlpha;
 
 static int S(int v) { return MulDiv(v, (int)g_dpi, 96); }
 static RECT R(int l, int t, int r, int b) { RECT x{ l, t, r, b }; return x; }
@@ -237,8 +245,9 @@ static int CardCols() {
 
 // header buttons
 static RECT BackRect()   { int s = S(32); return R(S(10), (HeaderH() - s) / 2, S(10) + s, (HeaderH() + s) / 2); }
-static RECT PlusRect()   { int s = S(32); return R(g_W - S(12) - s, (HeaderH() - s) / 2, g_W - S(12), (HeaderH() + s) / 2); }
-static RECT GlobalRect() { int w = S(126), h = S(28); return R(g_W - S(12) - w, (HeaderH() - h) / 2, g_W - S(12), (HeaderH() + h) / 2); }
+static RECT CloseRect()  { int s = S(28); return R(g_W - S(10) - s, (HeaderH() - s) / 2, g_W - S(10), (HeaderH() + s) / 2); }
+static RECT PlusRect()   { int s = S(32), e = CloseRect().left - S(6); return R(e - s, (HeaderH() - s) / 2, e, (HeaderH() + s) / 2); }
+static RECT GlobalRect() { int w = S(126), h = S(28), e = CloseRect().left - S(6); return R(e - w, (HeaderH() - h) / 2, e, (HeaderH() + h) / 2); }
 
 // groups screen
 static RECT GroupRow(int i) {
@@ -297,9 +306,28 @@ static int MaxScroll() { return std::max(0, ContentH() - (ViewBottom() - ViewTop
 static void ClampScroll() { g_scroll = std::max(0, std::min(g_scroll, MaxScroll())); }
 static void Redraw() { InvalidateRect(g_hwnd, nullptr, FALSE); }
 
+// ---- overlay fade: after kIdleMs without hover or action the window dims; any activity brings it back
+static void Touch() { g_lastActive = GetTickCount64(); g_alphaTarget = kFullAlpha; }
+
+static void FadeTick() {
+    ULONGLONG now = GetTickCount64();
+    POINT p; GetCursorPos(&p);
+    HWND under = WindowFromPoint(p);
+    if (under && (under == g_hwnd || IsChild(g_hwnd, under))) g_lastActive = now;     // hovering
+    g_alphaTarget = (now - g_lastActive > kIdleMs) ? kFadedAlpha : kFullAlpha;
+    int a = g_alpha;
+    if (a < g_alphaTarget)      a = std::min(g_alphaTarget, a + 50);    // fade in: fast
+    else if (a > g_alphaTarget) a = std::max(g_alphaTarget, a - 8);     // fade out: slow
+    if (a != g_alpha) {
+        g_alpha = a;
+        SetLayeredWindowAttributes(g_hwnd, 0, (BYTE)g_alpha, LWA_ALPHA);
+    }
+}
+
 // ------------------------------------------------------------------ hit testing
 static Hit HitTest(POINT p) {
     auto in = [&](const RECT& r) { return PtInRect(&r, p) != 0; };
+    if (in(CloseRect())) return Hit{ HK::Close, -1 };
     switch (g_screen) {
     case Screen::Groups: {
         if (in(PlusRect())) return Hit{ HK::Plus, -1 };
@@ -374,7 +402,11 @@ static void PaintHeader(HDC dc, const std::wstring& title, bool back, int rightK
     RECT ln = R(0, HeaderH() - 1, g_W, HeaderH());
     b = CreateSolidBrush(C_LINE); FillRect(dc, &ln, b); DeleteObject(b);
 
-    int tl = S(14), tr = g_W - S(12);
+    RECT cr = CloseRect(); bool hc = g_hot.k == HK::Close;
+    RoundFill(dc, cr, S(8), hc ? C_DANGER : C_HEADER);
+    Txt(dc, L"\u00D7", cr, g_fTitle, hc ? RGB(255, 255, 255) : C_MUTED, CENTER);
+
+    int tl = S(14), tr = cr.left - S(8);
     if (back) {
         RECT br = BackRect();
         RoundFill(dc, br, S(8), g_hot.k == HK::Back ? C_BTNHOT : C_HEADER);
@@ -519,6 +551,8 @@ static void PaintAll(HDC dc) {
     case Screen::Edit:   PaintEdit(dc);   break;
     case Screen::Cards:  PaintCards(dc);  break;
     }
+    // thin outline, since the window has no frame of its own
+    HBRUSH ob = CreateSolidBrush(RGB(72, 76, 84)); FrameRect(dc, &all, ob); DeleteObject(ob);
 }
 
 // ------------------------------------------------------------------ icon (GDI)
@@ -645,6 +679,7 @@ static void OpenCards(int gi) {
 }
 
 static void Bump(int i) {
+    Touch();
     if (g_screen != Screen::Cards || i < 0 || i >= CardCount()) return;
     ++g_counts[i];
     g_flashUntil[i] = GetTickCount64() + 140;
@@ -697,6 +732,7 @@ static void SaveGroup() {
 
 static void Activate(const Hit& h) {
     switch (h.k) {
+    case HK::Close:    DestroyWindow(g_hwnd); break;
     case HK::Back:     SetScreen(Screen::Groups); break;
     case HK::Plus:     OpenEdit(-1); break;
     case HK::Global:   g_global = !g_global; if (g_global) RegisterGlobal(); else UnregisterGlobal(); Redraw(); break;
@@ -739,9 +775,36 @@ static LRESULT CALLBACK EditSub(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id,
 
 // --------------------------------------------------------------------- window
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {            // any interaction wakes the overlay up
+    case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_MOUSEWHEEL:
+    case WM_KEYDOWN: case WM_SYSKEYDOWN: case WM_HOTKEY: case WM_COMMAND:
+    case WM_EDIT_ENTER: case WM_EDIT_ESC: case WM_SHOWAPP: case WM_NCLBUTTONDOWN:
+        Touch();
+        break;
+    }
     switch (msg) {
+    case WM_NCCALCSIZE:                                // no non-client area: the client fills the whole window
+        if (wp) return 0;
+        break;
+    case WM_NCHITTEST: {                               // frameless: our own resize borders + drag by the header
+        POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ScreenToClient(hwnd, &p);
+        int b = S(6);
+        bool L = p.x < b, Rr = p.x >= g_W - b, T = p.y < b, B = p.y >= g_H - b;
+        if (T && L) return HTTOPLEFT;
+        if (T && Rr) return HTTOPRIGHT;
+        if (B && L) return HTBOTTOMLEFT;
+        if (B && Rr) return HTBOTTOMRIGHT;
+        if (L) return HTLEFT;
+        if (Rr) return HTRIGHT;
+        if (T) return HTTOP;
+        if (B) return HTBOTTOM;
+        if (p.y >= 0 && p.y < HeaderH() && HitTest(p).k == HK::None) return HTCAPTION;
+        return HTCLIENT;
+    }
     case WM_CREATE: {
         g_hwnd = hwnd;
+        SetTimer(hwnd, TIMER_TICK, 40, nullptr);
         g_nameEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)ID_NAME, g_hInst, nullptr);
         g_elemEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)ID_ELEM, g_hInst, nullptr);
         for (HWND e : { g_nameEdit, g_elemEdit }) {
@@ -862,6 +925,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Bump((int)wp - 1);
         return 0;
     case WM_TIMER:
+        if (wp == TIMER_TICK) { FadeTick(); return 0; }
         if (wp == TIMER_FLASH) {
             ULONGLONG now = GetTickCount64(); bool any = false;
             for (int i = 0; i < kMaxElems; ++i) if (g_flashUntil[i] > now) any = true;
@@ -889,6 +953,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         UnregisterGlobal();
         KillTimer(hwnd, TIMER_FLASH);
+        KillTimer(hwnd, TIMER_TICK);
         PostQuitMessage(0);
         return 0;
     }
@@ -940,16 +1005,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     wc.hIcon = g_iconBig; wc.hIconSm = g_iconSmall;
     RegisterClassExW(&wc);
 
-    // floating overlay: always on top, starts in the top-right corner of the primary screen's work area
-    const DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, ex = WS_EX_TOPMOST;
-    RECT wr{ 0, 0, S(420), S(540) };
-    AdjustWindowRectEx(&wr, style, FALSE, ex);
-    int w = wr.right - wr.left, h = wr.bottom - wr.top;
+    // frameless floating overlay: always on top, no taskbar button, starts in the top-right corner
+    const DWORD style = WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN;       // THICKFRAME only enables edge resizing
+    const DWORD ex = WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW;
+    int w = S(420), h = S(540);
     RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     int x = wa.right - w - S(16), y = wa.top + S(16);
 
     HWND hwnd = CreateWindowExW(ex, kClass, kTitle, style, x, y, w, h, nullptr, nullptr, hInst, nullptr);
     if (!hwnd) return 1;
+    SetLayeredWindowAttributes(hwnd, 0, (BYTE)kFullAlpha, LWA_ALPHA);
+    g_lastActive = GetTickCount64();
     ShowWindow(hwnd, nShow);
     UpdateWindow(hwnd);
 
