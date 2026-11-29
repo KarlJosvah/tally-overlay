@@ -783,6 +783,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     }
     switch (msg) {
+    // The window keeps WS_THICKFRAME only so Windows lets us resize it from the edges. When it loses (or gains)
+    // activation, Windows repaints that frame in the inactive/active frame colour, which showed up as a white
+    // border over our edges. Suppress all non-client painting; the thin outline is drawn by PaintAll().
+    case WM_NCACTIVATE:
+        return DefWindowProcW(hwnd, msg, wp, -1);      // lParam = -1: update the state but do not repaint the frame
+    case WM_NCPAINT:
+        return 0;
     case WM_NCCALCSIZE:                                // no non-client area: the client fills the whole window
         if (wp) return 0;
         break;
